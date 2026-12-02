@@ -327,3 +327,63 @@ describe('SQL and screen contract', () => {
     expect(idSource).toContain('Input your ClearNumber # here');
   });
 });
+
+describe('ClearNumber origin allow-list', () => {
+  const sql = fs.readFileSync(
+    path.join(root, 'supabase/migrations/009_clearnumber_origin_app.sql'),
+    'utf8'
+  );
+
+  function originAllowed(origin, referer) {
+    const body = sql.match(
+      /CREATE OR REPLACE FUNCTION private\.clearnumber_origin_allowed\(\)[\s\S]*?AS \$\$([\s\S]*?)\$\$/
+    );
+    if (!body) throw new Error('clearnumber_origin_allowed body missing');
+    const source = body[1];
+    const hosts = [...source.matchAll(/origin = '(https:\/\/[^']+)'/g)].map((match) => match[1]);
+    const originPatterns = [...source.matchAll(/origin ~ '([^']+)'/g)].map((match) => new RegExp(match[1]));
+    const refererPatterns = [...source.matchAll(/referer ~ '([^']+)'/g)].map((match) => new RegExp(match[1]));
+    origin = String(origin || '').trim().toLowerCase();
+    referer = String(referer || '').trim().toLowerCase();
+    if (origin !== '') {
+      return hosts.includes(origin) || originPatterns.some((pattern) => pattern.test(origin));
+    }
+    return refererPatterns.some((pattern) => pattern.test(referer));
+  }
+
+  test('allows the three ClearNumber hosts and rejects lookalikes', () => {
+    const allowed = [
+      'https://clearnumber.kaluaja.org',
+      'https://app.clearnumber.ng',
+      'https://app.clearnumber.app',
+    ];
+    for (const host of allowed) {
+      expect(originAllowed(host, '')).toBe(true);
+      expect(originAllowed('', host)).toBe(true);
+      expect(originAllowed('', host + '/workbook')).toBe(true);
+    }
+    expect(originAllowed('http://localhost:5173', '')).toBe(true);
+    expect(originAllowed('', 'http://127.0.0.1:3000/')).toBe(true);
+
+    const rejected = [
+      'https://app.clearnumber.app.evil.com',
+      'https://clearnumber.app',
+      'https://app.clearnumber.app.evil.com/workbook',
+      'https://clearnumber.kaluaja.org.evil.com',
+      'https://app.clearnumber.ng.evil.com',
+      'http://localhost.evil.com',
+    ];
+    for (const host of rejected) {
+      expect(originAllowed(host, '')).toBe(false);
+      expect(originAllowed('', host)).toBe(false);
+    }
+    expect(originAllowed('https://evil.example', 'https://app.clearnumber.app/')).toBe(false);
+
+    expect(sql).toMatch(
+      /CREATE OR REPLACE FUNCTION private\.clearnumber_origin_allowed\(\)\s+RETURNS boolean\s+LANGUAGE plpgsql\s+STABLE\s+SET search_path = public/
+    );
+    expect(sql).toContain(
+      'REVOKE ALL ON FUNCTION private.clearnumber_origin_allowed() FROM PUBLIC, anon, authenticated'
+    );
+  });
+});
